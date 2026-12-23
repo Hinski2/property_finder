@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from property_finder import scraper as scraper_module
+from property_finder.cache import DetailsCache
 from property_finder.cli import import_pages, save
 from property_finder.models import SearchCriteria
 from property_finder.parser import ParseError, parse_search
@@ -173,6 +174,38 @@ def test_since_ignores_old_investment_and_continues(sleeps):
 
     result = make(handler).search(SearchCriteria(), max_pages=2, since=datetime(2026, 12, 23, tzinfo=timezone.utc))
     assert [o.id for o in result.offers] == [2, 3]
+
+
+def test_details_cache_skips_known_offers(sleeps, tmp_path):
+    seen = []
+
+    def handler(request):
+        seen.append(request.path)
+        if "/oferta/" in request.path:
+            return Response(200, text=DETAILS)
+        return Response(200, text=results([item(1), item(2)]))
+
+    path = tmp_path / "cache.json"
+    for expected_detail_requests in (2, 0):
+        seen.clear()
+        result = make(handler, cache=DetailsCache(path)).search(SearchCriteria(), details=True)
+        assert [o.details.description for o in result.offers] == ["Opis", "Opis"]
+        assert sum("/oferta/" in p for p in seen) == expected_detail_requests
+
+
+def test_interrupt_keeps_results_and_cache(sleeps, tmp_path):
+    def handler(request):
+        if "/oferta/" not in request.path:
+            return Response(200, text=results([item(1), item(2)]))
+        if request.path.endswith("ID2"):
+            raise KeyboardInterrupt
+        return Response(200, text=DETAILS)
+
+    path = tmp_path / "cache.json"
+    result = make(handler, cache=DetailsCache(path)).search(SearchCriteria(), details=True)
+    assert [o.details is not None for o in result.offers] == [True, False]
+    assert "przerwano przez użytkownika" in result.warnings[0]
+    assert DetailsCache(path).get(1) is not None
 
 
 def test_csv(tmp_path):

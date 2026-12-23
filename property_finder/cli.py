@@ -9,6 +9,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from .cache import DetailsCache
 from .models import Estate, Market, Offer, OfferDetails, SearchCriteria, SearchResult, Sort, Transaction
 from .parser import ParseError, parse_search
 from .scraper import OtodomScraper, ScraperError
@@ -46,6 +47,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--today", action="store_true",
                    help="tylko oferty dodane dzisiaj (sortuje od najnowszych i kończy na pierwszej starszej)")
     p.add_argument("--details", action="store_true", help="pobierz też stronę każdej oferty")
+    p.add_argument("--cache", type=Path, default=Path("data/szczegoly.json"),
+                   help="plik z już pobranymi szczegółami ofert (używany z --details)")
+    p.add_argument("--no-cache", action="store_true", help="nie czytaj ani nie zapisuj pamięci szczegółów")
     p.add_argument("--delay", type=_delay, default=2.0, help="przerwa między zapytaniami w sekundach")
     source = p.add_mutually_exclusive_group()
     source.add_argument("--links", action="store_true", help="tylko wypisz adresy do otwarcia w przeglądarce")
@@ -115,8 +119,10 @@ def main() -> int:
             if not result.total_pages:
                 raise ParseError("; ".join(result.warnings))
         else:
-            with OtodomScraper(delay=args.delay) as scraper:
-                result = scraper.search(criteria, max_pages=pages, details=args.details, since=since)
+            cache = DetailsCache(args.cache) if args.details and not args.no_cache else None
+            with OtodomScraper(delay=args.delay, cache=cache) as scraper:
+                result = scraper.search(criteria, max_pages=pages, details=args.details, since=since,
+                                        progress=lambda msg: print(msg, file=sys.stderr))
     except (ScraperError, ParseError) as e:
         print(f"Błąd: {e}", file=sys.stderr)
         return 1

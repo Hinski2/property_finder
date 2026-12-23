@@ -1,10 +1,12 @@
 """Pobieranie stron Otodom: po kolei, z przerwami i ponawianiem chwilowych błędów."""
 
 import time
+from collections.abc import Callable
 from datetime import datetime
 
 from curl_cffi import requests
 
+from .cache import DetailsCache
 from .models import Offer, SearchCriteria, SearchResult, Sort
 from .parser import ParseError, parse_details, parse_search
 
@@ -29,9 +31,11 @@ def _newer_than(offers: list[Offer], since: datetime | None) -> tuple[list[Offer
 
 
 class OtodomScraper:
-    def __init__(self, delay: float = 2.0, retries: int = 3, session: requests.Session | None = None):
+    def __init__(self, delay: float = 2.0, retries: int = 3, session: requests.Session | None = None,
+                 cache: DetailsCache | None = None):
         self.delay = delay
         self.retries = retries
+        self.cache = cache
         self._last_request: float | None = None
         # impersonate podszywa się pod przeglądarkę (TLS/HTTP2 fingerprint i nagłówki)
         self._client = session or requests.Session(impersonate="chrome", headers={"Accept-Language": "pl"}, timeout=30)
@@ -69,11 +73,13 @@ class OtodomScraper:
         raise ScraperError(f"{error} dla {url} (prób: {self.retries + 1})")
 
     def search(self, criteria: SearchCriteria, max_pages: int = 1, details: bool = False,
-               since: datetime | None = None) -> SearchResult:
+               since: datetime | None = None, progress: Callable[[str], None] | None = None) -> SearchResult:
         """Pobiera do `max_pages` stron wyników.
 
         Z `since` zwraca tylko oferty dodane od tej chwili: wymusza sortowanie od
         najnowszych i przestaje pobierać strony po pierwszej, na której są starsze.
+        `progress` dostaje krótkie komunikaty o postępie pobierania szczegółów.
+        Ctrl+C w trakcie pobierania szczegółów zachowuje to, co już mamy.
 
         Błąd pierwszej strony jest zgłaszany wyjątkiem. Późniejsze błędy kończą
         pobieranie, ale zebrane oferty zostają, a powód trafia do `warnings`.
@@ -98,16 +104,32 @@ class OtodomScraper:
         result.offers = list(offers.values())
 
         if details:
-            for offer in result.offers:
-                if offer.estate == "INVESTMENT":
-                    continue
-                try:
-                    offer.details = parse_details(self._get(offer.url))
-                except ParseError as e:
-                    result.warnings.append(f"brak szczegółów oferty {offer.id}: {e}")
-                except ScraperError as e:
-                    result.warnings.append(f"brak szczegółów oferty {offer.id}: {e}")
-                    if "HTTP 404" not in str(e) and "HTTP 410" not in str(e):
-                        result.warnings.append("przerwano pobieranie szczegółów")
-                        break
+            try:
+                self._fetch_details(result, progress)
+            except KeyboardInterrupt:
+                result.warnings.append("przerwano przez użytkownika; część ofert bez szczegółów")
+            finally:
+                if self.cache:
+                    self.cache.save()
         return result
+
+    def _fetch_details(self, result: SearchResult, progress: Callable[[str], None] | None) -> None:
+        todo = [o for o in result.offers if o.estate != "INVESTMENT"]
+        for number, offer in enumerate(todo, 1):
+            if self.cache and (cached := self.cache.get(offer.id)):
+                offer.details = cached
+                continue
+            if progress:
+                progress(f"szczegóły ofert: {number}/{len(todo)}")
+            try:
+                offer.details = parse_details(self._get(offer.url))
+            except ParseError as e:
+                result.warnings.append(f"brak szczegółów oferty {offer.id}: {e}")
+            except ScraperError as e:
+                result.warnings.append(f"brak szczegółów oferty {offer.id}: {e}")
+                if "HTTP 404" not in str(e) and "HTTP 410" not in str(e):
+                    result.warnings.append("przerwano pobieranie szczegółów")
+                    break
+            else:
+                if self.cache:
+                    self.cache.put(offer.id, offer.details)
